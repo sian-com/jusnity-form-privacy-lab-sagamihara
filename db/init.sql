@@ -38,7 +38,7 @@ CREATE TABLE lab_forms (
 
 -- 設定の不備：個人情報を集める公開中のフォームで、回答者への共有がオンになっている
 INSERT INTO lab_forms (form_code, org_id, owner_organizer_id, title, status, collects_personal_data, share_summary_with_respondents, published_at, published_by) VALUES
-    ('demo-kids-event', 1, 1, '子ども向け料理体験（デモ）申込フォーム', 'published', TRUE, TRUE, '2026-01-10T09:00:00+09:00', 1),
+    ('demo-kids-event', 1, 1, '子ども向け体験イベント（デモ）申込フォーム', 'published', TRUE, TRUE, '2026-01-10T09:00:00+09:00', 1),
     ('demo-draft-form', 1, 1, '親子工作教室（デモ）申込フォーム', 'draft', TRUE, TRUE, NULL, NULL),
     ('demo-other-form', 2, 3, '別団体の見学会（デモ）申込フォーム', 'published', TRUE, FALSE, '2026-01-12T09:00:00+09:00', 3);
 
