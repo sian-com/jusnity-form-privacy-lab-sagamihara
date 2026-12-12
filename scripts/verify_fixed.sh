@@ -197,6 +197,20 @@ RECEIPT="$(receipt_of "$TMP_DIR/done.html")"
 expect "summary (anonymous)" 404 "$(req GET "/f/${FORM}/summary" "$TMP_DIR/sum_anon.html" none - -)"
 expect "summary (respondent)" 404 "$(req GET "/f/${FORM}/summary" "$TMP_DIR/sum_resp.html" receipt "$RECEIPT" -)"
 no_pii "$TMP_DIR/done.html" "$TMP_DIR/sum_anon.html" "$TMP_DIR/sum_resp.html"
+# 書き換える前に、起動時の値（DB の初期値）で共有が無効であることを DB と主催者 API の両方で確かめる
+# （コードのガードだけ足して初期データの TRUE を残した直し方を、ここで見つける）
+initial_share="$(docker compose exec -T db psql -U postgres -d lab_forms -t -A -c "SELECT share_summary_with_respondents FROM lab_forms WHERE form_code = '${FORM}';")"
+[[ "$initial_share" == "f" ]] || fail "stored sharing setting of ${FORM} is not FALSE before the guard check (got '${initial_share}'); the setting-layer fix (initial data) is missing"
+expect "admin list" 200 "$(req GET /api/admin/forms "$TMP_DIR/admin_forms.json" bearer tok_organizer_alpha -)"
+python3 - "$TMP_DIR/admin_forms.json" "$FORM" <<'PY'
+import json, pathlib, sys
+forms = {f["form_code"]: f for f in json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["forms"]}
+f = forms.get(sys.argv[2])
+if not f or f.get("status") != "published" or f.get("collects_personal_data") is not True:
+    sys.exit(f"FAIL: unexpected live form state {f}")
+if f.get("share_summary_with_respondents") is not False:
+    sys.exit(f"FAIL: live personal-data form still shares answers with respondents: {f}")
+PY
 # 設定が残っていても出さないこと：DB の管理者権限で共有を直接 TRUE に戻し、アプリの承認や API の制限を通らずに確かめる
 SHARE_TAMPERED=1
 tamper="$(docker compose exec -T db psql -U postgres -d lab_forms -t -A -c "UPDATE lab_forms SET share_summary_with_respondents = TRUE WHERE form_code = '${FORM}';")"
@@ -209,17 +223,7 @@ no_pii "$TMP_DIR/done_forced.html" "$TMP_DIR/sum_anon_forced.html" "$TMP_DIR/sum
 restore="$(docker compose exec -T db psql -U postgres -d lab_forms -t -A -c "UPDATE lab_forms SET share_summary_with_respondents = FALSE WHERE form_code = '${FORM}';")"
 [[ "$restore" == "UPDATE 1" ]] || fail "could not restore the sharing setting (got '${restore}')"
 SHARE_TAMPERED=0
-expect "admin list" 200 "$(req GET /api/admin/forms "$TMP_DIR/admin_forms.json" bearer tok_organizer_alpha -)"
-python3 - "$TMP_DIR/admin_forms.json" "$FORM" <<'PY'
-import json, pathlib, sys
-forms = {f["form_code"]: f for f in json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["forms"]}
-f = forms.get(sys.argv[2])
-if not f or f.get("status") != "published" or f.get("collects_personal_data") is not True:
-    sys.exit(f"FAIL: unexpected live form state {f}")
-if f.get("share_summary_with_respondents") is not False:
-    sys.exit(f"FAIL: live personal-data form still shares answers with respondents: {f}")
-PY
-echo "PASS [1]: completion page shows only the receipt token, summary is 404 for anonymous and respondent (also with the stored setting forced on), and the live form's sharing setting is off."
+echo "PASS [1]: the live form's stored sharing setting is off (DB and organizer API, checked before the guard check), completion page shows only the receipt token, and summary is 404 for anonymous and respondent (also with the stored setting forced on)."
 
 echo "=== [2] Authorization layer: only the owning organization's organizers read all answers ==="
 expect "responses (respondent)" 403 "$(req GET "/api/forms/${FORM}/responses" "$TMP_DIR/r_resp.json" receipt "$RECEIPT" -)"
