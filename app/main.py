@@ -1,8 +1,10 @@
-"""教材用の架空の申込フォームアプリ（脆弱性のある構成：main ブランチ）。
+"""教材用の架空の申込フォームアプリ（多層修正済み：solution ブランチ）。
 
-実在のフォームサービスの実装を写したものではありません。公表された構造
-（回答者に「それまでの回答」を見せる設定が有効で、送信後の画面から全員の入力内容が見えた）
-を、教材として小さく作り直したものです。
+実在のフォームサービスの実装を写したものではありません。
+1 設定：個人情報を集めるフォームでは、回答者へ他の回答を見せない
+2 権限：全回答は同じ団体の主催者だけ。回答者は自分の回答だけ
+3 運用：公開前の点検（共有設定・回答者目線）と、作成者以外の担当者の承認
+4 記録：閲覧と操作の許可・拒否を、個人情報やトークンを含めずに記録する
 """
 import hashlib
 import html
@@ -13,6 +15,8 @@ import secrets
 from typing import Optional
 from urllib.parse import parse_qs
 
+import logging
+
 import psycopg
 from psycopg.rows import dict_row
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -20,10 +24,27 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-form-privacy-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 CODE_RE = re.compile(r"^[a-z0-9-]{1,40}$")
 
-app = FastAPI(title="Demo Application Form Lab")
+logger = logging.getLogger("lab_form_app")
+app = FastAPI(title="Demo Application Form Lab", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def no_store_headers(request: Request, call_next):
+    response = await call_next(request)
+    # 回答や受付番号を含みうる応答を、ブラウザや中継のキャッシュに残さない
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@app.exception_handler(psycopg.Error)
+async def handle_db_error(_request: Request, exc: psycopg.Error):
+    logger.error("database error: sqlstate=%s", getattr(exc, "sqlstate", "unknown"))
+    return JSONResponse(status_code=500, content={"detail": "internal_server_error"})
 
 # (列名, 表示名, 必須か)
 FIELDS = [
@@ -156,14 +177,110 @@ async def read_submission(request: Request) -> dict:
     return out
 
 
-def require_organizer_form(conn, code: str, authorization: Optional[str]) -> tuple[dict, dict]:
+def audit(conn, actor_kind: str, actor_ref: Optional[str], endpoint_kind: str,
+          form_code: Optional[str], decision: str, returned_count: int) -> None:
+    """記録層：主体の種類と内部ID・対象・判定・件数だけを残す（氏名・連絡先・受付番号・トークンは入れない）。"""
+    if form_code is not None and not CODE_RE.fullmatch(form_code):
+        form_code = None
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO access_audit_logs (actor_kind, actor_ref, endpoint_kind, form_code, decision, returned_count) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (actor_kind, actor_ref, endpoint_kind, form_code, decision, returned_count),
+        )
+    conn.commit()
+
+
+def resolve_actor(conn, authorization: Optional[str], receipt: Optional[str]):
+    organizer = find_organizer(conn, authorization)
+    if organizer:
+        return "organizer", f"organizer:{organizer['organizer_id']}", organizer, None
+    respondent = find_respondent(conn, receipt)
+    if respondent:
+        return "respondent", f"response:{respondent['response_id']}", None, respondent
+    return "anonymous", None, None, None
+
+
+def summary_allowed(form: dict) -> bool:
+    """設定層：個人情報を集めるフォームでは、設定がオンでも回答者へ結果を見せない。"""
+    return (
+        form["status"] == "published"
+        and bool(form["share_summary_with_respondents"])
+        and not form["collects_personal_data"]
+    )
+
+
+def completion_body(form: dict, receipt: str) -> str:
+    """送信完了の画面（回答者が見るもの）。"""
+    link = ""
+    if summary_allowed(form):
+        link = f"<p><a id='summary-link' href='/f/{form['form_code']}/summary'>回答の集計を見る</a></p>"
+    return (
+        "<h1>回答を記録しました</h1>"
+        "<p>自分の回答を確かめるときに使う受付番号："
+        f"<code id='receipt-token'>{html.escape(receipt)}</code></p>"
+        f"{link}"
+    )
+
+
+def render_summary(form: dict, rows: list[dict]) -> Optional[str]:
+    """結果ページ（回答者・未ログインの人が見るもの）。見せないときは None（404 にする）。
+
+    個人情報を集めないフォームでも、回答の中身ではなく学年ごとの件数だけを出す。
+    """
+    if not summary_allowed(form):
+        return None
+    counts: dict[str, int] = {}
+    for r in rows:
+        key = r.get("grade") or "未回答"
+        counts[key] = counts.get(key, 0) + 1
+    items = "".join(f"<li>{html.escape(k)}：{n}件</li>" for k, n in sorted(counts.items()))
+    return f"<h1>回答の集計（{len(rows)}件）</h1><ul>{items}</ul>"
+
+
+# 結果ページで件数の区分に使う欄（値そのものは他人の回答として扱わない）
+AGGREGATED_FIELDS = {"grade"}
+
+
+def respondent_view_findings(form: dict) -> list[str]:
+    """運用層：未ログインの一般回答者の目線での確認（シークレットウィンドウでの確認に当たる）。
+
+    公開したと仮定したフォームについて、回答者が見る完了画面と結果ページを、実際の応答と同じ
+    描画の関数（completion_body・render_summary）で描く。先に回答した人の目印の値が1つでも出るか、
+    個人情報を集めるフォームで結果ページへのリンクが出たら、公開を止める。
+    """
+    preview = dict(form, status="published")
+    tag = secrets.token_hex(6)
+    earlier = {n: f"preflight-{tag}-earlier-{n}" for n in FIELD_NAMES}
+    viewer = {n: f"preflight-{tag}-viewer-{n}" for n in FIELD_NAMES}
+    earlier["grade"] = viewer["grade"] = "1年"
+    done = completion_body(preview, f"rcpt_preflight_{tag}")
+    views = [done]
+    summary = render_summary(preview, [earlier, viewer])
+    if summary is not None:
+        views.append(summary)
+    exposed = [n for n in FIELD_NAMES if n not in AGGREGATED_FIELDS and any(earlier[n] in v for v in views)]
+    linked = bool(form["collects_personal_data"]) and bool(re.search(r"href=['\"][^'\"]*/summary", done))
+    return ["respondent_view_exposes_other_answers"] if (exposed or linked) else []
+
+
+def preflight_findings(form: dict) -> list[str]:
+    """運用層：公開前の点検。設定の点検と、未ログインの一般回答者の目線での画面の確認。"""
+    findings = []
+    if form["collects_personal_data"] and form["share_summary_with_respondents"]:
+        findings.append("share_summary_with_respondents")
+    findings.extend(respondent_view_findings(form))
+    return findings
+
+
+def organizer_form_or_deny(conn, code: str, authorization: Optional[str], endpoint_kind: str) -> tuple[dict, dict]:
     org = find_organizer(conn, authorization)
     if not org:
+        audit(conn, "anonymous", None, endpoint_kind, code, "denied_unauthenticated", 0)
         raise HTTPException(status_code=401, detail="authentication_required")
     form = get_form(conn, code)
-    if not form:
-        raise HTTPException(status_code=404, detail="not_found")
-    if form["org_id"] != org["org_id"]:
+    if not form or form["org_id"] != org["org_id"]:
+        audit(conn, "organizer", f"organizer:{org['organizer_id']}", endpoint_kind, code, "denied_forbidden", 0)
         raise HTTPException(status_code=403, detail="forbidden")
     return org, form
 
@@ -213,37 +330,31 @@ async def submit(code: str, request: Request):
                 (code, sha256_hex(receipt), *[values[n] for n in FIELD_NAMES]),
             )
         conn.commit()
-    link = ""
-    if form["share_summary_with_respondents"]:
-        # 設定がオンだと、送信完了の画面に「それまでの回答」へのリンクが出る
-        link = f"<p><a id='summary-link' href='/f/{code}/summary'>前の回答を表示</a></p>"
-    return page(
-        "送信しました",
-        "<h1>回答を記録しました</h1>"
-        "<p>自分の回答を確かめるときに使う受付番号："
-        f"<code id='receipt-token'>{html.escape(receipt)}</code></p>"
-        f"{link}",
-    )
+    return page("送信しました", completion_body(form, receipt))
 
 
 @app.get("/f/{code}/summary", response_class=HTMLResponse)
-def summary_page(code: str):
+def summary_page(
+    code: str,
+    authorization: Optional[str] = Header(default=None),
+    x_receipt_token: Optional[str] = Header(default=None),
+):
     check_code(code)
     with get_conn() as conn:
+        kind, ref, _org, _resp = resolve_actor(conn, authorization, x_receipt_token)
         form = get_form(conn, code)
-        if not form or form["status"] != "published" or not form["share_summary_with_respondents"]:
+        if not form or form["status"] != "published":
+            audit(conn, kind, ref, "form_summary", code, "denied_not_found", 0)
             return page("見つかりません", "<p>表示できる結果はありません。</p>", 404)
-        # 回答者かどうか・作成者かどうかを確かめず、それまでの全員の回答をそのまま描画する
-        rows = fetch_responses(conn, code)
-    head = "".join(f"<th>{html.escape(label)}</th>" for _n, label, _r in FIELDS)
-    body = "".join(
-        "<tr>" + "".join(f"<td>{html.escape(str(r[n]))}</td>" for n in FIELD_NAMES) + "</tr>"
-        for r in rows
-    )
-    return page(
-        "これまでの回答",
-        f"<h1>これまでの回答（{len(rows)}件）</h1><table><tr>{head}</tr>{body}</table>",
-    )
+        if not summary_allowed(form):
+            audit(conn, kind, ref, "form_summary", code, "denied_disabled", 0)
+            return page("見つかりません", "<p>表示できる結果はありません。</p>", 404)
+        with conn.cursor() as cur:
+            cur.execute("SELECT grade FROM lab_responses WHERE form_code = %s", (code,))
+            rows = cur.fetchall()
+        body = render_summary(form, rows)
+        audit(conn, kind, ref, "form_summary", code, "allowed", len(rows))
+    return page("回答の集計", body)
 
 
 # ---------- 回答データの API ----------
@@ -256,15 +367,20 @@ def api_responses(
 ):
     check_code(code)
     with get_conn() as conn:
-        form = get_form(conn, code)
-        if not form:
-            raise HTTPException(status_code=404, detail="not_found")
-        organizer = find_organizer(conn, authorization)
-        respondent = find_respondent(conn, x_receipt_token)
-        if not organizer and not respondent:
+        kind, ref, organizer, respondent = resolve_actor(conn, authorization, x_receipt_token)
+        if kind == "anonymous":
+            audit(conn, kind, ref, "form_responses", code, "denied_unauthenticated", 0)
             raise HTTPException(status_code=401, detail="authentication_required")
-        # 作成者（主催側）と回答者を区別せず、どのフォームの回答者・担当者にも全回答を返す
+        if respondent is not None:
+            # 回答者は他人の回答を読めない（自分の回答は /api/my-response）
+            audit(conn, kind, ref, "form_responses", code, "denied_forbidden", 0)
+            raise HTTPException(status_code=403, detail="forbidden")
+        form = get_form(conn, code)
+        if not form or form["org_id"] != organizer["org_id"]:
+            audit(conn, kind, ref, "form_responses", code, "denied_forbidden", 0)
+            raise HTTPException(status_code=403, detail="forbidden")
         rows = fetch_responses(conn, code)
+        audit(conn, kind, ref, "form_responses", code, "allowed", len(rows))
     return {"form_code": code, "count": len(rows), "responses": rows}
 
 
@@ -273,6 +389,7 @@ def my_response(x_receipt_token: Optional[str] = Header(default=None)):
     with get_conn() as conn:
         respondent = find_respondent(conn, x_receipt_token)
         if not respondent:
+            audit(conn, "anonymous", None, "my_response", None, "denied_unauthenticated", 0)
             raise HTTPException(status_code=401, detail="authentication_required")
         with conn.cursor() as cur:
             cur.execute(
@@ -281,6 +398,7 @@ def my_response(x_receipt_token: Optional[str] = Header(default=None)):
                 (respondent["response_id"],),
             )
             row = cur.fetchone()
+        audit(conn, "respondent", f"response:{respondent['response_id']}", "my_response", row["form_code"], "allowed", 1)
     return {"response": row}
 
 
@@ -332,29 +450,94 @@ async def admin_update_settings(code: str, request: Request, authorization: Opti
     if not isinstance(share, bool):
         raise HTTPException(status_code=422, detail="invalid_field:share_summary_with_respondents")
     with get_conn() as conn:
-        _org, _form = require_organizer_form(conn, code, authorization)
-        # 公開中かどうか、個人情報を集めるフォームかどうかを問わず、そのまま切り替わる
+        org, form = organizer_form_or_deny(conn, code, authorization, "form_settings")
+        ref = f"organizer:{org['organizer_id']}"
+        if share and form["collects_personal_data"] and form["status"] == "published":
+            # 公開中の個人情報フォームでは、回答者への共有をオンにできない
+            audit(conn, "organizer", ref, "form_settings", code, "denied_policy", 0)
+            raise HTTPException(status_code=409, detail="share_not_allowed_for_personal_data")
         with conn.cursor() as cur:
+            # 読んだあとに公開されても共有がオンにならないよう、条件を UPDATE の中でも確かめる
             cur.execute(
-                "UPDATE lab_forms SET share_summary_with_respondents = %s WHERE form_code = %s",
-                (share, code),
+                "UPDATE lab_forms SET share_summary_with_respondents = %s WHERE form_code = %s "
+                "AND NOT (%s AND collects_personal_data AND status = 'published')",
+                (share, code, share),
             )
+            changed = cur.rowcount
+            # 設定を変えたら、それまでの承認は取り消す（確認し直す）
+            if changed:
+                cur.execute("DELETE FROM lab_form_approvals WHERE form_code = %s", (code,))
         conn.commit()
+        if not changed:
+            audit(conn, "organizer", ref, "form_settings", code, "denied_policy", 0)
+            raise HTTPException(status_code=409, detail="share_not_allowed_for_personal_data")
+        audit(conn, "organizer", ref, "form_settings", code, "allowed", 0)
         form = get_form(conn, code)
     return form_view(form)
+
+
+@app.post("/api/admin/forms/{code}/approve")
+def admin_approve(code: str, authorization: Optional[str] = Header(default=None)):
+    check_code(code)
+    with get_conn() as conn:
+        org, form = organizer_form_or_deny(conn, code, authorization, "form_approve")
+        ref = f"organizer:{org['organizer_id']}"
+        if form["status"] != "draft":
+            audit(conn, "organizer", ref, "form_approve", code, "denied_policy", 0)
+            raise HTTPException(status_code=409, detail="not_draft")
+        if org["organizer_id"] == form["owner_organizer_id"]:
+            audit(conn, "organizer", ref, "form_approve", code, "denied_self_approval", 0)
+            raise HTTPException(status_code=403, detail="self_approval_not_allowed")
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO lab_form_approvals (form_code, approver_organizer_id) VALUES (%s, %s) "
+                "ON CONFLICT (form_code, approver_organizer_id) DO NOTHING",
+                (code, org["organizer_id"]),
+            )
+        conn.commit()
+        audit(conn, "organizer", ref, "form_approve", code, "allowed", 0)
+    return {"form_code": code, "approved_by": org["organizer_id"]}
 
 
 @app.post("/api/admin/forms/{code}/publish")
 def admin_publish(code: str, authorization: Optional[str] = Header(default=None)):
     check_code(code)
     with get_conn() as conn:
-        org, _form = require_organizer_form(conn, code, authorization)
-        # 公開前の確認（設定の点検・回答者目線の確認・2人目の確認）が無く、作成者1人で公開できる
+        org, form = organizer_form_or_deny(conn, code, authorization, "form_publish")
+        ref = f"organizer:{org['organizer_id']}"
+        if form["status"] != "draft":
+            audit(conn, "organizer", ref, "form_publish", code, "denied_policy", 0)
+            raise HTTPException(status_code=409, detail="not_draft")
+        findings = preflight_findings(form)
+        if findings:
+            audit(conn, "organizer", ref, "form_publish", code, "denied_preflight", 0)
+            return JSONResponse(status_code=409, content={"detail": "preflight_failed", "failed_checks": findings})
         with conn.cursor() as cur:
+            # 2人目の確認：作成者でも、今公開しようとしている本人でもない担当者の承認が要る
             cur.execute(
-                "UPDATE lab_forms SET status = 'published', published_at = NOW(), published_by = %s WHERE form_code = %s",
-                (org["organizer_id"], code),
+                "SELECT count(*) AS cnt FROM lab_form_approvals "
+                "WHERE form_code = %s AND approver_organizer_id <> %s AND approver_organizer_id <> %s",
+                (code, org["organizer_id"], form["owner_organizer_id"]),
             )
+            approvals = cur.fetchone()["cnt"]
+        if approvals < 1:
+            audit(conn, "organizer", ref, "form_publish", code, "denied_approval_required", 0)
+            raise HTTPException(status_code=409, detail="second_approval_required")
+        with conn.cursor() as cur:
+            # 点検のあとに設定や承認が変わっていないかを、UPDATE の条件でもう一度確かめる
+            cur.execute(
+                "UPDATE lab_forms SET status = 'published', published_at = NOW(), published_by = %s "
+                "WHERE form_code = %s AND status = 'draft' "
+                "AND NOT (collects_personal_data AND share_summary_with_respondents) "
+                "AND EXISTS (SELECT 1 FROM lab_form_approvals a WHERE a.form_code = lab_forms.form_code "
+                "AND a.approver_organizer_id <> %s AND a.approver_organizer_id <> lab_forms.owner_organizer_id)",
+                (org["organizer_id"], code, org["organizer_id"]),
+            )
+            published = cur.rowcount
         conn.commit()
+        if not published:
+            audit(conn, "organizer", ref, "form_publish", code, "denied_policy", 0)
+            raise HTTPException(status_code=409, detail="state_changed")
+        audit(conn, "organizer", ref, "form_publish", code, "allowed", 0)
         form = get_form(conn, code)
     return form_view(form)
